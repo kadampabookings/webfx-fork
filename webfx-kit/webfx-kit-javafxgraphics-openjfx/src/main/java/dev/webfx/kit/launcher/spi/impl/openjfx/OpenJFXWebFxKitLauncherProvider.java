@@ -6,9 +6,11 @@ import dev.webfx.kit.util.properties.FXProperties;
 import dev.webfx.kit.util.properties.Unregisterable;
 import dev.webfx.platform.console.Console;
 import dev.webfx.platform.os.OperatingSystem;
+import dev.webfx.platform.shutdown.Shutdown;
 import dev.webfx.platform.util.function.Factory;
 import javafx.application.Application;
 import javafx.application.HostServices;
+import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyObjectProperty;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.geometry.Bounds;
@@ -62,11 +64,53 @@ public final class OpenJFXWebFxKitLauncherProvider extends WebFxKitLauncherProvi
 
     @Override
     public void launchApplication(Factory<Application> applicationFactory, String... args) {
+        // FAIL FAST ON A TOOLKIT THAT IS ALREADY UP. Application.launch() does not report this
+        // collision: it parks on LauncherImpl's latch, which nothing is left to count down, and the
+        // process hangs with an idle application thread and not a word said. Anything that boots the
+        // platform while starting the toolkit itself -- a test harness, an embedder -- meets it as an
+        // occasional hang rather than as a double start, which is a great deal harder to recognise
+        // than the exception below.
+        if (isJavaFxToolkitRunning())
+            throw new IllegalStateException(
+                "the JavaFX toolkit is already running, so Application.launch() would deadlock rather"
+                + " than launch anything. Platform.startup() has been called, or an application"
+                + " launched, before the boot reached APPLICATION_LAUNCH_LEVEL. Boot without that"
+                + " level, or let this launcher start the toolkit -- not both.");
         OpenJFXWebFxKitLauncherProvider.applicationFactory = applicationFactory;
+        // NAMED. The one clue to a launch gone wrong is this thread's stack in a dump, and "Thread-2"
+        // does not say whose thread it is or what it was trying to do.
         new Thread(() -> {
-            Application.launch(FxKitWrapperApplication.class, args);
-            System.exit(0);
-        }).start();
+            int exitStatus = 0;
+            try {
+                Application.launch(FxKitWrapperApplication.class, args);
+            } catch (Throwable failedToLaunch) {
+                Console.error("The application launch failed", failedToLaunch);
+                exitStatus = 1;
+            }
+            // THE PLATFORM'S OWN EXIT, not System.exit(0). Both reach the module booters' exitModule()
+            // -- the JRE shutdown provider holds a JVM hook that fires the EXIT event either way -- so
+            // this is not about cleanup being skipped. It is about what the cleanup is TOLD: a raw
+            // System.exit reports the application's own orderly shutdown to every hook as
+            // ShutdownEventOrigin.SYSTEM, as though something outside had killed it, and it can only
+            // ever say 0. An application that died on the way up now says so to whatever started it.
+            Shutdown.exit(exitStatus);
+        }, "webfx-application-launcher").start();
+    }
+
+    /**
+     * Whether a JavaFX toolkit is already running in this process.
+     *
+     * <p>Asked of {@code Platform.runLater}, which refuses with {@code IllegalStateException} until the
+     * toolkit is up, because JavaFX publishes no "is it started" of its own. The posted runnable does
+     * nothing, and is only ever posted in the case where there is a running toolkit to discard it.
+     */
+    private static boolean isJavaFxToolkitRunning() {
+        try {
+            Platform.runLater(() -> {});
+            return true;
+        } catch (IllegalStateException notStartedYet) {
+            return false;
+        }
     }
 
     private static void onJavaFxToolkitReady() {

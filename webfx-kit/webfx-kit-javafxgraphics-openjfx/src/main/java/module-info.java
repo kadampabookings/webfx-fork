@@ -13,6 +13,7 @@ module webfx.kit.javafxgraphics.openjfx {
     requires webfx.platform.console;
     requires webfx.platform.os;
     requires webfx.platform.scheduler;
+    requires webfx.platform.shutdown;
     requires webfx.platform.uischeduler;
     requires webfx.platform.util;
 
